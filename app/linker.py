@@ -344,7 +344,7 @@ def link(modules, host, raw_modules=None):
         for mod in modules:
             r = readers.get(mod.module_id)
             if r is None:
-                r = E.Reader(mod.path, module=mod.name)
+                r = mod.reader()
                 opened.append(r)
                 readers[mod.module_id] = r
             _resolve_module(result, mod, r, placements, winners, host)

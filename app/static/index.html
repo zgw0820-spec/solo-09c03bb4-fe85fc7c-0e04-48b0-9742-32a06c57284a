@@ -46,6 +46,25 @@ host_lock=0xffffffff82400000</textarea>
     </div>
   </section>
 
+  <section class="panel">
+    <h2>2.5 · 从库补齐（GNU ar 静态库，最多 12 个 .o）</h2>
+    <div class="fill-row">
+      <label class="file-inline">选择静态库
+        <input type="file" id="library" accept=".a,application/x-archive">
+      </label>
+      <button id="fill" class="primary">从库补齐 Fill from archive</button>
+      <span id="fill-status" class="status"></span>
+    </div>
+    <div class="hint">按库中原序向已选模块追加最少成员（并列取库内序号列表字典序最小者）；入选序号见下表，模块目录只新增这些成员，整组随即标为在用，可直接打包。无解 / 冲突 / 库损坏时不新增模块、不改在用状态。</div>
+    <div id="fill-result" class="hidden">
+      <div id="fill-summary" class="tabs-legend"></div>
+      <table id="fill-table">
+        <thead><tr><th>库内序号</th><th>成员</th><th>大小</th><th>是否入选</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
   <section class="panel actions">
     <button id="preflight" class="primary">预检 Preflight</button>
     <button id="pack" class="accent">打包并下载 Pack &amp; Download</button>

@@ -44,6 +44,16 @@ python3 -m unittest discover -s tests -v
    32 MiB 节的 RSS 增幅远低于 12 MiB。下载在独立请求线程中进行，其他请求（改配置、预检）不受影响。
 7. **Bundle 重导入**：下载后的 bundle `.o` 可再选入网页校验；对同一宿主，bundle 中记录的
    虚址与节摘要必须与预检一致，并逐节显示 match/mismatch。
+8. **从库补齐（Fill from archive）**：预检报缺失外部符号时，上传普通 GNU `ar` 静态库
+   （至多 12 个 `.o`，支持 `//` 长文件名与重名成员），服务按库中原序向已选模块追加
+   **最少**的成员使整组通过当前宿主的预检；成员数并列时取库内序号列表字典序最小的一组。
+   网页列出全部成员与入选序号，模块目录只落盘入选成员，整组随即标为在用、可直接打包；
+   补齐后的节虚址与 SHA-256 摘要与手工追加完全一致。库上传走流式落盘、成员经切片
+   `pread` 读取，32 MiB 成员的库在上传与补齐期间的 RSS 峰值增幅远低于 12 MiB。
+   - 补齐期间其他人可照常预检；若期间有人预检成功并更换了在用模块，本次补齐报 **409 冲突**。
+   - 无解、冲突或库损坏（坏魔数、断尾、长名引用越界、成员 ELF 节表超出成员边界）时，
+     不新增模块、不改在用状态；库损坏一律给出**库内字节偏移（十进制 + 十六进制）与原因**，
+     服务继续可用。
 
 ## Bundle 结构
 
@@ -73,6 +83,7 @@ python3 -m unittest discover -s tests -v
 | DELETE | `/api/modules/<id>` | 删除上传模块；在用 → 409 |
 | POST | `/api/preflight` | JSON：`{"modules":[...], "host":{"code":[a,b],"data":[a,b],"symbols":{...}}}` |
 | POST | `/api/pack` | 同上；成功后返回 bundle `.o`（`Content-Disposition: attachment`） |
+| POST | `/api/library/complete` | `multipart/form-data`：`modules`（JSON id 数组）、`host`（JSON 宿主配置）、`archive`（GNU ar 静态库）。返回补齐后的预检结果与 `fill`（入选序号/成员清单）；无解 422、冲突 409、库损坏 400（含库内字节偏移） |
 | POST | `/api/bundle/verify` | multipart 或原始 bundle；返回逐节摘要/虚址比对 |
 
 ## 测试覆盖
@@ -81,3 +92,9 @@ python3 -m unittest discover -s tests -v
 重定位越出目标节、断尾；对齐/窗口/NOBITS 布局；强/弱/宿主冲突、缺失外部符号、局部隔离；
 32 位溢出与超窗定位；打包→重导入虚址与摘要一致、篡改 bundle 可检测；32 MiB 节 RSS 增幅；
 HTTP 全流程（含坏包后进程仍存活、打包下载、重导入、慢下载与并发配置变更）；Docker Compose 文件存在。
+
+`tests/test_library.py` 覆盖从库补齐：GNU ar 短名/`//` 长名/重名解析、坏魔数/断尾/坏
+fmag/长名引用越界/成员 ELF 节表越界（均带库内字节偏移）、12 成员上限；最小集选择、传递
+依赖链、并列字典序、无解与不可修复失败；流式 multipart（含二进制内嵌边界序列与 4 MiB
+落盘）；HTTP 端到端入选序号/目录只新增入选成员/在用状态、与手工追加的虚址摘要一致性、
+RSS 峰值增幅 ≤ 12 MiB、坏库不改状态且服务存活；并发预检与在用集变更的 409 冲突回滚。

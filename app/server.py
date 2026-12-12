@@ -17,6 +17,9 @@ from . import elf as E
 from . import linker as L
 from . import samples as S
 from . import pack as P
+from . import ar as AR
+from . import multipart as MP
+from . import library as LIB
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 MAX_UPLOAD = 512 * 1024 * 1024
@@ -28,6 +31,10 @@ class State:
         self.modules = {}  # id -> {'name','path','size','valid',...}
         self.order = []
         self.in_use = []  # module ids referenced by the most recent preflight
+        # Bumped on every successful preflight; a fill that starts at one
+        # generation and finds a different one at commit reports a conflict,
+        # even if the in-use list happened to change and change back.
+        self.preflight_generation = 0
         self.pack_failures = []
         sample_dir = os.environ.get("GSB_SAMPLES_DIR") or os.path.join(
             tempfile.gettempdir(), "gsb-samples"
@@ -63,6 +70,8 @@ class State:
             "expect": info.get("expect"),
             "description": info.get("description", ""),
             "in_use": mid in self.in_use,
+            "library_index": info.get("library_index"),
+            "library_ordinal": info.get("library_ordinal"),
         }
 
     def snapshot(self):
@@ -75,6 +84,11 @@ class State:
 
 
 STATE = State()
+
+# Testing seam: when set, it is invoked after the fill search finishes and
+# before the final preflight commits.  Used to interleave a foreign
+# preflight and exercise the conflict branch deterministically.
+FILL_HOOK = None
 
 
 def _json_default(obj):
@@ -196,12 +210,29 @@ def public_result(result):
     return out
 
 
-def run_preflight(payload):
+class ConflictError(Exception):
+    """Another client changed the in-use module set mid-operation."""
+
+
+def run_preflight(payload, expect_generation=None):
     ids = _parse_ids(payload)
     try:
         host = parse_host(payload)
     except ValueError as exc:
         return 400, {"ok": False, "errors": [{"reason": str(exc), "kind": "host"}]}
+
+    def _check_generation():
+        if expect_generation is None:
+            return
+        with STATE.lock:
+            current = STATE.preflight_generation
+        if current != expect_generation:
+            raise ConflictError(
+                "the in-use module set changed (another preflight "
+                "succeeded in the meantime); retry the fill"
+            )
+
+    _check_generation()
     try:
         modules = _load_modules(ids)
     except E.PackError as exc:
@@ -212,16 +243,124 @@ def run_preflight(payload):
         with STATE.lock:
             STATE.last_result = {"ok": False, "errors": [{"reason": str(exc)}]}
         return 400, STATE.last_result
+    _check_generation()
     result = L.link(modules, host)
     result["module_ids"] = ids
     if result["ok"]:
         # only a successful preflight marks modules as in use; a rejected
         # attempt leaves the previous selection state untouched.
         with STATE.lock:
+            if expect_generation is not None and \
+                    STATE.preflight_generation != expect_generation:
+                raise ConflictError(
+                    "the in-use module set changed (another preflight "
+                    "succeeded in the meantime); retry the fill"
+                )
             STATE.in_use = list(ids)
+            STATE.preflight_generation += 1
     with STATE.lock:
         STATE.last_result = public_result(result)
     return (200 if result["ok"] else 422), result
+
+
+def complete_from_library(archive_path, ids, host):
+    """Run the fill-from-archive workflow against shared server state.
+
+    All heavy work (archive parsing, ELF metadata, search, candidate links)
+    happens without holding STATE.lock so other clients keep preflighting.
+    The registry is only touched inside the lock and every failure rolls it
+    back, leaving the module catalog and in-use set exactly as they were.
+    """
+    # Snapshot the preflight generation: any successful foreign preflight
+    # that lands before we commit turns this fill into a conflict, even if
+    # the in-use list changed and then changed back.
+    with STATE.lock:
+        expected_generation = STATE.preflight_generation
+        for mid in ids:
+            if mid not in STATE.modules:
+                raise ValueError("unknown module id %r" % mid)
+
+    base_modules = _load_modules(ids)
+    members = AR.parse_archive(archive_path)
+    lib_token = "lib:" + uuid.uuid4().hex
+    member_modules = AR.load_member_modules(archive_path, members, lib_token)
+
+    chosen = LIB.search_fill(base_modules, member_modules, host)
+
+    workdir = tempfile.mkdtemp(prefix="gsb-library-")
+    registered = []
+    final_ids = list(ids)
+    try:
+        chosen_members = [members[i] for i in chosen]
+        for member in chosen_members:
+            dest = os.path.join(workdir, "%02d-%s" % (member.ordinal, member.name))
+            AR.extract_member(archive_path, member, dest)
+            mid = "%s:%d" % (lib_token, member.index)
+            info = {
+                "id": mid,
+                "name": member.name,
+                "path": dest,
+                "size": member.size,
+                "source": "library",
+                "valid": True,
+                "library_index": member.index,
+                "library_ordinal": member.ordinal,
+            }
+            with STATE.lock:
+                STATE.modules[mid] = info
+                STATE.order.append(mid)
+            registered.append(mid)
+            final_ids.append(mid)
+
+        if FILL_HOOK is not None:
+            FILL_HOOK()
+        payload = {"modules": final_ids, "host": _host_json(host)}
+        code, result = run_preflight(
+            payload, expect_generation=expected_generation
+        )
+        if not result.get("ok"):
+            # Defensive: the search already proved this combination links.
+            raise LIB.NoSolution(
+                "the selected archive members failed the final preflight",
+                result.get("errors"),
+            )
+        # Keep the extracted files; rollback below only runs on failure.
+        workdir = None
+    finally:
+        if workdir is not None:
+            with STATE.lock:
+                for mid in registered:
+                    STATE.modules.pop(mid, None)
+                    if mid in STATE.order:
+                        STATE.order.remove(mid)
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    result["fill"] = {
+        "ok": True,
+        "archive_members": [
+            {
+                "index": m.index,
+                "ordinal": m.ordinal,
+                "name": m.name,
+                "size": m.size,
+                "selected": m.index in chosen,
+            }
+            for m in members
+        ],
+        "selected_indices": chosen,
+        "selected_ordinals": [i + 1 for i in chosen],
+        "appended_count": len(chosen),
+        "module_ids": [m for m in final_ids if m not in ids],
+    }
+    return result
+
+
+def _host_json(host):
+    return {
+        "code": [str(host["code"][0]), str(host["code"][1])],
+        "data": [str(host["data"][0]), str(host["data"][1])],
+        "symbols": {k: str(v) for k, v in (host.get("symbols") or {}).items()},
+    }
 
 
 def _compare_with_preflight(report, last):
@@ -406,9 +545,21 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bundle/verify":
                 self._handle_bundle_verify()
                 return
+            if path == "/api/library/complete":
+                self._handle_library_complete()
+                return
             self._send_json(404, {"error": "not found"})
         except BrokenPipeError:
             pass
+        except MP.MultipartError as exc:
+            self._send_json(400, {"ok": False, "errors": [{"reason": str(exc),
+                                                            "kind": "bad_multipart"}]})
+        except ConflictError as exc:
+            self._send_json(
+                409,
+                {"ok": False, "conflict": True,
+                 "errors": [{"reason": str(exc), "kind": "conflict"}]},
+            )
         except ValueError as exc:
             self._send_json(400, {"ok": False, "errors": [{"reason": str(exc)}]})
         except E.PackError as exc:
@@ -539,6 +690,57 @@ class Handler(BaseHTTPRequestHandler):
                 }
             )
         self._send_json(200, report)
+
+    def _handle_library_complete(self):
+        ctype = self.headers.get("Content-Type") or ""
+        if "multipart/form-data" not in ctype:
+            raise MP.MultipartError(
+                "library fill requires multipart/form-data with an 'archive' file"
+            )
+        length = self._read_body()
+        tmpdir = tempfile.mkdtemp(prefix="gsb-ar-")
+        try:
+            fields, files = MP.parse_multipart(
+                self.rfile, length, ctype, tmpdir
+            )
+            part = files.get("archive")
+            if part is None:
+                raise MP.MultipartError("missing multipart file field 'archive'")
+            archive_path = part["path"]
+            try:
+                ids = json.loads(fields.get("modules") or "[]")
+            except ValueError:
+                raise MP.MultipartError("field 'modules' must be a JSON array")
+            if not isinstance(ids, list) or not ids or not all(
+                isinstance(x, str) for x in ids
+            ):
+                raise MP.MultipartError("field 'modules' must be a non-empty id array")
+            with STATE.lock:
+                unknown = [mid for mid in ids if mid not in STATE.modules]
+            if unknown:
+                raise MP.MultipartError("unknown module id %r" % unknown[0])
+            try:
+                host_field = json.loads(fields.get("host") or "{}")
+            except ValueError:
+                raise MP.MultipartError("field 'host' must be a JSON object")
+            host = parse_host({"host": host_field})
+            try:
+                result = complete_from_library(archive_path, ids, host)
+            except LIB.NoSolution as exc:
+                body = {
+                    "ok": False,
+                    "fill": {"ok": False, "reason": exc.reason},
+                    "errors": [
+                        {"reason": exc.reason, "kind": "no_solution"}
+                    ] + list(exc.errors or []),
+                }
+                self._send_json(422, body)
+                return
+            self._send_json(200, public_result(result))
+        finally:
+            # The archive upload itself is always transient; member files
+            # extracted for a successful fill live in a separate directory.
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
     def _handle_pack(self, result, payload):
         out_path = os.path.join(tempfile.mkdtemp(prefix="gsb-pack-"), "bundle.o")

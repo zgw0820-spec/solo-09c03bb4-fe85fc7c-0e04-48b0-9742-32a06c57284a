@@ -70,11 +70,15 @@ function renderCatalog(mods) {
     const tag = m.valid
       ? '<span class="tag ok">valid</span>'
       : '<span class="tag bad">' + (m.expect || "invalid") + "</span>";
+    const inUseBadge = m.in_use ? '<span class="tag inuse">在用</span>' : "";
+    const libTag = m.source === "library"
+      ? '<span class="tag lib">库#' + m.library_ordinal + "</span>"
+      : "";
     const inUse = state.selection.includes(m.id);
     const sizeKb = (m.size / 1024).toFixed(1);
     card.innerHTML =
       '<div class="grow"><div class="name"></div><div class="desc"></div></div>' +
-      tag +
+      libTag + inUseBadge + tag +
       '<span class="hint">' + sizeKb + " KiB</span>";
     card.querySelector(".name").textContent = m.name;
     card.querySelector(".desc").textContent = m.description || m.source;
@@ -382,6 +386,105 @@ async function doBundleVerify(file) {
   setStatus(b.ok ? "bundle 与预检一致" : "bundle 与预检不一致", b.ok ? "ok" : "bad");
 }
 
+async function doFill(file) {
+  if (state.busy) return;
+  if (!state.selection.length) {
+    setFillStatus("请先选择至少一个已选模块再从库补齐", "bad");
+    return;
+  }
+  state.busy = true;
+  $("#fill").disabled = true;
+  setFillStatus("上传并补齐中…", "");
+  try {
+    const fd = new FormData();
+    fd.append("modules", JSON.stringify(state.selection.slice()));
+    fd.append("host", JSON.stringify(hostPayload().host));
+    fd.append("archive", file);
+    const r = await api("/api/library/complete", { method: "POST", body: fd });
+    if (!r.ok) {
+      const first = (r.body.errors || [{}])[0];
+      if (r.body.conflict) {
+        setFillStatus("冲突：期间其他人成功预检并更换了在用模块，请重试", "bad");
+      } else {
+        setFillStatus("补齐失败：" + (first.reason || r.status), "bad");
+      }
+      renderFillError(r.body);
+      return;
+    }
+    const b = r.body;
+    renderFillResult(b.fill);
+    const ords = b.fill.selected_ordinals.join(", ");
+    setFillStatus(
+      "补齐成功：追加 " + b.fill.appended_count + " 个成员（库内序号 " + ords + "），整组已标为在用",
+      "ok"
+    );
+    // the appended members are now part of the selection and in use
+    for (const mid of b.fill.module_ids) {
+      if (!state.selection.includes(mid)) state.selection.push(mid);
+    }
+    renderSelection();
+    renderResult(b);
+    await refreshModules();
+  } catch (err) {
+    setFillStatus("错误：" + err.message, "bad");
+  } finally {
+    state.busy = false;
+    $("#fill").disabled = false;
+  }
+}
+
+function setFillStatus(text, cls) {
+  const el = $("#fill-status");
+  el.textContent = text;
+  el.className = "status" + (cls ? " " + cls : "");
+}
+
+function renderFillResult(fill) {
+  const panel = $("#fill-result");
+  panel.classList.remove("hidden");
+  const sum = $("#fill-summary");
+  sum.innerHTML =
+    '<span class="kv">入选数 <b>' + fill.appended_count + "</b></span>" +
+    '<span class="kv">入选序号 <b>' +
+    (fill.selected_ordinals.map((n) => "#" + n).join(", ") || "—") +
+    "</b></span>";
+  const tb = $("#fill-table tbody");
+  tb.innerHTML = "";
+  for (const m of fill.archive_members || []) {
+    const tr = document.createElement("tr");
+    const cells = ["#" + m.ordinal, m.name, (m.size / 1024).toFixed(1) + " KiB",
+      m.selected ? "✓ 入选" : ""];
+    cells.forEach((text, i) => {
+      const td = document.createElement("td");
+      td.textContent = text;
+      if (i === 1) td.className = "mono";
+      if (i === 3 && m.selected) td.className = "match-ok";
+      tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+  }
+}
+
+function renderFillError(body) {
+  const panel = $("#fill-result");
+  panel.classList.remove("hidden");
+  $("#fill-summary").innerHTML = "";
+  const tb = $("#fill-table tbody");
+  tb.innerHTML = "";
+  const tr = document.createElement("tr");
+  const td = document.createElement("td");
+  td.colSpan = 4;
+  td.className = "err-reason";
+  const first = (body.errors || [{}])[0];
+  let text = first.reason || "补齐失败";
+  if (first.offset !== undefined && first.offset !== null) {
+    text += "（库内字节偏移 " + (first.offset_hex || ("0x" + first.offset.toString(16))) + "）";
+  }
+  td.textContent = text;
+  tr.appendChild(td);
+  tb.appendChild(tr);
+}
+
 function bind() {
   $("#preflight").onclick = () => doPreflight(false);
   $("#pack").onclick = () => doPreflight(true);
@@ -409,6 +512,12 @@ function bind() {
     ev.target.value = "";
     if (file) doBundleVerify(file);
   };
+  $("#library").onchange = (ev) => {
+    const file = ev.target.files[0];
+    ev.target.value = "";
+    if (file) doFill(file);
+  };
+  $("#fill").onclick = () => $("#library").click();
   document.querySelectorAll(".tabs button").forEach((btn) => {
     btn.onclick = () => {
       document.querySelectorAll(".tabs button").forEach((b) => b.classList.remove("on"));

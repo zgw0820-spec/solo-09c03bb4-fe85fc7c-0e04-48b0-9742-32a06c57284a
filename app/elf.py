@@ -168,6 +168,8 @@ class Module:
     symtab_index: int
     symtab: Section
     plan: dict | None = None
+    base: int = 0
+    slice_length: int | None = None
 
     def section(self, index: int) -> Section:
         return self.sections[index]
@@ -175,12 +177,43 @@ class Module:
     def open(self):
         return os.open(self.path, os.O_RDONLY)
 
+    def reader(self):
+        """A fresh Reader positioned on this module's bytes.
+
+        Archive-sourced modules are read through a slice so every offset
+        stays relative to the member rather than the archive.
+        """
+        return Reader(self.path, module=self.name,
+                      base=self.base, slice_length=self.slice_length)
+
 
 class Reader:
-    def __init__(self, path: str, module: str | None = None):
+    """Random-access reader over a file or a byte slice of one.
+
+    ``base``/``slice_length`` address an archive member embedded in a larger
+    file: every offset is interpreted relative to the slice and reads go
+    through ``pread`` at ``base + offset``.  Only bytes explicitly requested
+    are ever loaded, so a 32 MiB member costs nothing until its contents are
+    streamed.
+    """
+
+    def __init__(self, path: str, module: str | None = None,
+                 base: int = 0, slice_length: int | None = None):
         self.path = path
         self.fd = os.open(path, os.O_RDONLY)
-        self.size = os.fstat(self.fd).st_size
+        self.base = base
+        file_size = os.fstat(self.fd).st_size
+        if slice_length is None:
+            self.size = file_size
+        else:
+            if base < 0 or base + slice_length > file_size:
+                raise PackError(
+                    "slice [0x%x, 0x%x) is outside the file (size 0x%x)"
+                    % (base, base + slice_length, file_size),
+                    offset=base,
+                    module=module,
+                )
+            self.size = slice_length
         self.module = module
 
     def close(self):
@@ -203,7 +236,7 @@ class Reader:
             )
         if length == 0:
             return b""
-        data = os.pread(self.fd, length, offset)
+        data = os.pread(self.fd, length, self.base + offset)
         if len(data) != length:
             raise PackError(
                 "short read at end of file (wanted %d bytes, got %d)"
@@ -712,59 +745,77 @@ def _read_plan(r: Reader, sec: Section):
 
 def load_module(path: str, module_id: str, name: str) -> Module:
     with Reader(path, module=name) as r:
-        ehdr = parse_ehdr(r)
-        sections = parse_shdrs(r, ehdr)
-        validate_sections(r, sections, ehdr["shstrndx"])
+        return _load(r, module_id, name, path, 0, None)
 
-        symtab_idx = None
-        plan = None
-        for sec in sections:
-            if sec.type == SHT_SYMTAB:
-                if symtab_idx is not None:
-                    raise PackError(
-                        "more than one symbol table in module",
-                        offset=sec.header_offset,
-                        module=name,
-                    )
-                symtab_idx = sec.index
-            if sec.name == ".gsb.plan" and sec.type != SHT_NOBITS:
-                plan = _read_plan(r, sec)
-        if symtab_idx is None:
-            raise PackError("module has no symbol table", offset=0, module=name)
-        symtab = sections[symtab_idx]
-        if symtab.link >= len(sections):
-            raise PackError(
-                "symbol table string table link %d out of range" % symtab.link,
-                offset=symtab.header_offset + 40,
-                module=name,
-            )
-        strtab = sections[symtab.link]
-        symbols = parse_symtab(r, sections, symtab, strtab)
 
-        reloc_sections = []
-        for sec in sections:
-            if sec.type != SHT_RELA:
-                continue
-            if sec.link != symtab_idx:
+def load_slice(path: str, module_id: str, name: str, base: int,
+               slice_length: int) -> Module:
+    """Load an ELF object embedded in another file (e.g. an ar member).
+
+    All validation offsets stay relative to the member; the reader adds the
+    archive base when it touches the file.
+    """
+    with Reader(path, module=name, base=base, slice_length=slice_length) as r:
+        return _load(r, module_id, name, path, base, slice_length)
+
+
+def _load(r: Reader, module_id: str, name: str, path: str,
+          base: int, slice_length: int | None) -> Module:
+    ehdr = parse_ehdr(r)
+    sections = parse_shdrs(r, ehdr)
+    validate_sections(r, sections, ehdr["shstrndx"])
+
+    symtab_idx = None
+    plan = None
+    for sec in sections:
+        if sec.type == SHT_SYMTAB:
+            if symtab_idx is not None:
                 raise PackError(
-                    "relocation section %r links symbol table %d, expected %d"
-                    % (sec.name, sec.link, symtab_idx),
-                    offset=sec.header_offset + 40,
+                    "more than one symbol table in module",
+                    offset=sec.header_offset,
                     module=name,
                 )
-            reloc_sections.append(
-                parse_rela_section(r, sections, symtab, len(symbols), sec)
-            )
-
-        return Module(
-            module_id=module_id,
-            name=name,
-            path=path,
-            size=r.size,
-            sections=sections,
-            symbols=symbols,
-            reloc_sections=reloc_sections,
-            symtab_index=symtab_idx,
-            symtab=symtab,
-            plan=plan,
+            symtab_idx = sec.index
+        if sec.name == ".gsb.plan" and sec.type != SHT_NOBITS:
+            plan = _read_plan(r, sec)
+    if symtab_idx is None:
+        raise PackError("module has no symbol table", offset=0, module=name)
+    symtab = sections[symtab_idx]
+    if symtab.link >= len(sections):
+        raise PackError(
+            "symbol table string table link %d out of range" % symtab.link,
+            offset=symtab.header_offset + 40,
+            module=name,
         )
+    strtab = sections[symtab.link]
+    symbols = parse_symtab(r, sections, symtab, strtab)
+
+    reloc_sections = []
+    for sec in sections:
+        if sec.type != SHT_RELA:
+            continue
+        if sec.link != symtab_idx:
+            raise PackError(
+                "relocation section %r links symbol table %d, expected %d"
+                % (sec.name, sec.link, symtab_idx),
+                offset=sec.header_offset + 40,
+                module=name,
+            )
+        reloc_sections.append(
+            parse_rela_section(r, sections, symtab, len(symbols), sec)
+        )
+
+    return Module(
+        module_id=module_id,
+        name=name,
+        path=path,
+        size=r.size,
+        sections=sections,
+        symbols=symbols,
+        reloc_sections=reloc_sections,
+        symtab_index=symtab_idx,
+        symtab=symtab,
+        plan=plan,
+        base=base,
+        slice_length=slice_length,
+    )

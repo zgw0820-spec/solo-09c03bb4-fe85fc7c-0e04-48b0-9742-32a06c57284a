@@ -54,6 +54,8 @@ code { font-family: var(--mono); background: #232833; padding: 1px 5px; border-r
 .tag { font-size: 10.5px; padding: 1px 7px; border-radius: 999px; border: 1px solid; }
 .tag.ok { color: var(--ok); border-color: #1d4a30; }
 .tag.bad { color: var(--bad); border-color: #5a2626; }
+.tag.inuse { color: var(--accent); border-color: #1f4f83; }
+.tag.lib { color: var(--warn); border-color: #5a4a26; }
 .card button { padding: 4px 10px; font-size: 12px; cursor: pointer; }
 .card .grow { flex: 1; min-width: 0; }
 .card .grow > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -66,6 +68,10 @@ code { font-family: var(--mono); background: #232833; padding: 1px 5px; border-r
 .selection li .grow { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .selection li button { padding: 1px 7px; font-size: 11px; cursor: pointer; }
 .actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.fill-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.fill-row .status { margin-left: 0; }
+#fill-table { margin-top: 12px; }
+#fill-result { margin-top: 12px; }
 button.primary { background: #14365c; border-color: #1f4f83; color: #cfe4ff; cursor: pointer; padding: 9px 18px; }
 button.accent { background: #1a4635; border-color: #23604a; color: #c8f0dd; cursor: pointer; padding: 9px 18px; }
 button.primary:hover, button.accent:hover { filter: brightness(1.15); }
